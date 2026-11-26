@@ -59,10 +59,49 @@ def projection_group_format(layers, prefixes):
     return formats[0]
 
 
+_EXL3_CODEBOOK_BITS = {
+    "lut_e4m3": frozenset((2, 3, 4)),
+    "mul1_e4m3": frozenset((2, 3, 4)),
+    "mcg": frozenset((3, 4, 5)),
+    "lut_fp16": frozenset((5, 6)),
+}
+
+
 def expert_format(layers, prefix):
     entry = layers.get(prefix)
     if not isinstance(entry, Mapping):
         raise ValueError(f"{prefix}: missing expert quantization declaration")
+    if entry.get("quant_algo") == "EXL3":
+        codebook = entry.get("codebook")
+        rate_structure = entry.get("rate_structure", "uniform")
+        bits = entry.get("bits")
+        fc2_bits = entry.get("fc2_bits")
+        intermediate_hadamard = entry.get("intermediate_hadamard", False)
+        manifest = entry.get("manifest")
+        allowed_bits = _EXL3_CODEBOOK_BITS.get(codebook, frozenset())
+        valid_fc2 = (
+            fc2_bits is None
+            if rate_structure == "uniform"
+            else type(fc2_bits) is int and fc2_bits in allowed_bits
+        )
+        if (codebook not in _EXL3_CODEBOOK_BITS
+                or rate_structure not in ("uniform", "per_expert_projection")
+                or type(bits) is not int or bits not in allowed_bits
+                or not valid_fc2
+                or type(intermediate_hadamard) is not bool
+                or not isinstance(manifest, str) or not manifest
+                or entry.get("weight_scale_encoding") is not None):
+            raise ValueError(f"{prefix}: invalid EXL3 expert declaration {entry!r}")
+        mode = "a8" if codebook in ("lut_e4m3", "mul1_e4m3") and not intermediate_hadamard else "a16"
+        return "exl3", mode
+    if entry.get("quant_algo") == "EXLR8":
+        codebook = entry.get("codebook", "mul1_e4m3")
+        profile = entry.get("profile")
+        if (codebook not in ("mul1_e4m3", "mcg")
+                or (profile is not None and (not isinstance(profile, str) or not profile))
+                or entry.get("weight_scale_encoding") is not None):
+            raise ValueError(f"{prefix}: invalid EXLR8 expert declaration {entry!r}")
+        return "exlr8", ("a8" if codebook == "mul1_e4m3" else "a16")
     if entry.get("weight_scale_encoding") in ("csf", "csf_32x2_v1"):
         if entry.get("quant_algo") == "NVFP4" and entry.get("group_size") == 16:
             return "nvfp4_csf", "a4"
@@ -73,6 +112,6 @@ def expert_format(layers, prefix):
     if fmt == "mxfp8":
         return fmt, "a8"
     if fmt not in ("nvfp4", "mxfp4"):
-        raise ValueError(f"{prefix}: expected FP4 or GGML block-quantized experts")
+        raise ValueError(f"{prefix}: expected FP4, EXL3, EXLR8, or GGML block-quantized experts")
     mode = "a16" if entry["quant_algo"] == "W4A16_NVFP4" else "a8" if fmt == "mxfp4" else "a4"
     return fmt, mode

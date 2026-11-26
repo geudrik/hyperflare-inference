@@ -58,6 +58,9 @@ def snapshot_directory(hub_cache: Path, checkpoint: Checkpoint) -> Path:
     return exact
 
 
+_EXLR8_MANIFEST_FORMATS = frozenset(("exlr8-v2-manifest", "exlr8-v4-manifest"))
+
+
 def _csf_container(snapshot: Path):
     path = snapshot / "manifest.json"
     if not path.is_file():
@@ -73,6 +76,70 @@ def _csf_stored_bytes(container, snapshot):
     return stored
 
 
+def _exlr8_container(snapshot: Path):
+    manifests_dir = snapshot / "manifests"
+    if not manifests_dir.is_dir():
+        return None
+    candidates = sorted(manifests_dir.glob("exlr8-manifest-*.json"))
+    if not candidates:
+        return None
+    manifests = []
+    for path in candidates:
+        value = json.loads(path.read_text())
+        if not isinstance(value, dict) or value.get("format") not in _EXLR8_MANIFEST_FORMATS:
+            raise ValueError(f"{path} has an unsupported exlr8 manifest format")
+        manifests.append(value)
+    return tuple(manifests)
+
+
+def _exlr8_widths(spec) -> set[int]:
+    widths: set[int] = set()
+    if isinstance(spec, list):
+        for item in spec:
+            widths.update(_exlr8_widths(item))
+    elif type(spec) is int:
+        widths.add(spec)
+    return widths
+
+
+def _exlr8_stored_bytes(manifests, snapshot: Path) -> int:
+    vocab = snapshot / "dense" / "exlr8-vocab.safetensors"
+    dense_dir = snapshot / "dense"
+    experts_dir = snapshot / "experts"
+    dense_files = sorted(dense_dir.glob("exlr8-dense-*.safetensors")) if dense_dir.is_dir() else []
+    expert_files = sorted(experts_dir.glob("exlr8-layer-*.safetensors")) if experts_dir.is_dir() else []
+    if not vocab.is_file() or not dense_files or not expert_files:
+        raise UsageError(f"{snapshot} is missing exlr8 dense or expert safetensors shards")
+    required = {vocab, *dense_files}
+    for container in manifests:
+        layers = container.get("layers")
+        if not isinstance(layers, dict) or not layers:
+            raise UsageError(f"{snapshot} has an invalid exlr8 layers manifest")
+        for key, entry in layers.items():
+            if not isinstance(key, str) or not key.isdigit() or not isinstance(entry, dict):
+                raise UsageError(f"{snapshot} has an invalid exlr8 layer manifest entry: {key!r}")
+            idx = int(key)
+            required.add(experts_dir / f"exlr8-layer-{idx:03d}.index.safetensors")
+            widths = set()
+            for proj in ("gate", "up", "down"):
+                widths.update(_exlr8_widths(entry.get(proj)))
+            shared = entry.get("shared")
+            if isinstance(shared, dict):
+                for proj in ("gate", "up", "down"):
+                    widths.update(_exlr8_widths(shared.get(proj)))
+            if not widths:
+                raise UsageError(f"{snapshot} layer {idx} declares no exlr8 bit widths")
+            for bits in widths:
+                required.add(experts_dir / f"exlr8-layer-{idx:03d}.k{bits}.safetensors")
+    if any(not path.is_file() for path in required):
+        raise UsageError(f"{snapshot} is missing required exlr8 layer shards")
+    files = sorted({*required, *expert_files})
+    sizes = [path.stat().st_size for path in files]
+    if any(size <= 0 for size in sizes):
+        raise UsageError(f"{snapshot} has an empty exlr8 safetensors shard")
+    return sum(sizes)
+
+
 def _snapshot_cached(snapshot: Path) -> bool:
     """Report whether the index and every tensor file it names are present."""
     try:
@@ -81,12 +148,15 @@ def _snapshot_cached(snapshot: Path) -> bool:
 
             inspect_indexed_checkpoint(snapshot)
             return True
+        exlr8 = _exlr8_container(snapshot)
+        if exlr8 is not None:
+            return (snapshot / "config.json").is_file() and _exlr8_stored_bytes(exlr8, snapshot) > 0
         index_path = snapshot / "model.safetensors.index.json"
         if not index_path.exists() and (snapshot / "model.safetensors").is_file():
             return (snapshot / "model.safetensors").stat().st_size > 0
         index = json.loads(index_path.read_text())
         return all((snapshot / shard).is_file() for shard in set(index["weight_map"].values()))
-    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, UsageError):
         return False
 
 
@@ -124,6 +194,10 @@ class ResolvedModel:
             container = _csf_container(snapshot)
             if container is not None:
                 _csf_stored_bytes(container, snapshot)
+                return
+            exlr8 = _exlr8_container(snapshot)
+            if exlr8 is not None:
+                _exlr8_stored_bytes(exlr8, snapshot)
                 return
             index_path = snapshot / "model.safetensors.index.json"
             if not index_path.exists() and (snapshot / "model.safetensors").is_file():
@@ -217,6 +291,7 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
         directory = directory.resolve()
         try:
             container = _csf_container(directory)
+            exlr8 = None if container is not None else _exlr8_container(directory)
         except (OSError, ValueError) as error:
             raise UsageError(f"{directory} has an unreadable checkpoint manifest: {error}") from error
         metadata = directory if container is None else directory / "metadata"
@@ -231,6 +306,7 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
         index = directory / "model.safetensors.index.json"
         single = directory / "model.safetensors"
         stored = (_csf_stored_bytes(container, directory) if container is not None else
+                  _exlr8_stored_bytes(exlr8, directory) if exlr8 is not None else
                   _stored_bytes(index, str(directory)) if index.exists() else
                   single.stat().st_size if single.is_file() else qualified.stored_bytes)
         return ResolvedModel(recipe, _replacement(qualified, str(directory), revision, stored), directory)
