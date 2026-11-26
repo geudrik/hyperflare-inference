@@ -10,7 +10,7 @@ import struct
 import pytest
 
 from ignition.preparation.checkpoint import CheckpointError, inspect_indexed_checkpoint
-from ignition.preparation.quantization import projection_group_format, quantized_layers
+from ignition.preparation.quantization import linear_format, projection_group_format, quantized_layers
 
 
 def _write_indexed(directory, total_size):
@@ -80,3 +80,42 @@ def test_projection_group_format_allows_uniform_tensor_fp8_and_rejects_mixed():
         projection_group_format(layers, ("q", "nv"))
     with pytest.raises(ValueError, match="nonempty"):
         projection_group_format(layers, ())
+
+
+def test_indexed_checkpoint_accepts_exl3_i16_and_f16_tensors(tmp_path):
+    trellis_bytes = bytes(2 * 8 * 8 * 48)
+    suh_bytes = bytes(2 * 128)
+    payload = trellis_bytes + suh_bytes
+    header = json.dumps({
+        "proj.trellis": {"dtype": "I16", "shape": [8, 8, 48], "data_offsets": [0, len(trellis_bytes)]},
+        "proj.suh": {"dtype": "F16", "shape": [128], "data_offsets": [len(trellis_bytes), len(payload)]},
+    }).encode()
+    (tmp_path / "weights.safetensors").write_bytes(
+        struct.pack("<Q", len(header)) + header + payload
+    )
+    index = {
+        "weight_map": {
+            "proj.trellis": "weights.safetensors",
+            "proj.suh": "weights.safetensors",
+        },
+        "metadata": {"total_size": len(payload)},
+    }
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+    manifest = inspect_indexed_checkpoint(tmp_path)
+    assert manifest.tensors["proj.trellis"].dtype == "I16"
+    assert manifest.tensors["proj.suh"].dtype == "F16"
+
+
+def test_exl3_linear_format_and_projection_group_validation():
+    layers = {
+        "gate": {"quant_algo": "EXL3", "codebook": "lut_e4m3", "bits": 3, "group_size": 128},
+        "up": {"quant_algo": "EXL3", "codebook": "lut_e4m3", "bits": 3, "group_size": 128},
+        "k4": {"quant_algo": "EXL3", "codebook": "lut_e4m3", "bits": 4, "group_size": 128},
+        "bad": {"quant_algo": "EXL3", "codebook": "lut_e4m3", "bits": 5},
+    }
+    assert linear_format(layers, "gate") == "exl3"
+    assert projection_group_format(layers, ("gate", "up")) == "exl3"
+    with pytest.raises(ValueError, match="share codebook and bit width"):
+        projection_group_format(layers, ("gate", "k4"))
+    with pytest.raises(ValueError, match="invalid EXL3 linear declaration"):
+        linear_format(layers, "bad")

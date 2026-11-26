@@ -35,6 +35,16 @@ def linear_format(layers, prefix):
                 or entry.get("packing") != "ggml" or entry.get("weight_scale_encoding") is not None):
             raise ValueError(f"{prefix}: invalid {algo} block encoding {entry!r}")
         return algo.lower()
+    if algo == "EXL3":
+        codebook = entry.get("codebook")
+        bits = entry.get("bits")
+        allowed_bits = _EXL3_CODEBOOK_BITS.get(codebook, frozenset())
+        if (codebook not in _EXL3_CODEBOOK_BITS
+                or type(bits) is not int or bits not in allowed_bits
+                or entry.get("group_size") not in (None, 128)
+                or entry.get("weight_scale_encoding") is not None):
+            raise ValueError(f"{prefix}: invalid EXL3 linear declaration {entry!r}")
+        return "exl3"
     if algo == "FP8" and entry.get("group_size") is None and entry.get("weight_scale_encoding") is None:
         return "tensor_fp8"
     group = {"MXFP8": 32, "MXFP4": 32, "NVFP4": 16, "W4A16_NVFP4": 16}.get(algo)
@@ -56,6 +66,10 @@ def projection_group_format(layers, prefixes):
     formats = [linear_format(layers, prefix) for prefix in prefixes]
     if len(set(formats)) != 1:
         raise ValueError("fused projections must use the same quantization format")
+    if formats[0] == "exl3":
+        specs = {(layers[prefix]["codebook"], layers[prefix]["bits"]) for prefix in prefixes}
+        if len(specs) != 1:
+            raise ValueError("fused EXL3 projections must share codebook and bit width")
     return formats[0]
 
 
